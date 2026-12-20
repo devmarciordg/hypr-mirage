@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hypr-mirage</title>
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><g><path class="blk" d="M48 62A14 14 0 0 1 62 48H194A14 14 0 0 1 208 62V124H48Z"/><path fill="#d8d8d2" d="M48 140H208V160H48Z M48 172H208V186H48Z M48 198H208V208H48Z"/></g></svg><b>hypr-mirage</b></div>
+  <nav class="tabs" id="tabs" role="tablist"></nav>
+  <div class="now" id="now"></div>
+</header>
+<main id="main">
+  <section class="view" id="v-library">
+    <div class="lib">
+      <div class="lib-main">
+        <div id="stage" class="stage"></div>
+        <div class="bar">
+          <label class="search"><input id="q" type="search" autocomplete="off"></label>
+          <div id="dd-sort"></div>
+          <div class="seg" id="sizes"><button data-s="s">S</button><button data-s="m">M</button><button data-s="l">L</button></div>
+          <button class="btn" id="b-refresh"></button>
+          <button class="btn" id="b-import"></button>
+          <button class="btn" id="b-folder"></button>
+        </div>
+        <div id="grid" class="grid"></div>
+      </div>
+      <aside id="insp" class="insp"></aside>
+    </div>
+  </section>
+  <section class="view" id="v-create"></section>
+  <section class="view" id="v-displays"></section>
+  <section class="view" id="v-settings"></section>
+</main>
+<footer class="foot" id="foot"></footer>
+<div id="toast" class="toast" hidden></div>
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
