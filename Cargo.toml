@@ -19,3 +19,13 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The manager waits on I/O and a web view; size matters more than speed there.
+[profile.release.package.hypr-mirage-ui]
+opt-level = "s"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

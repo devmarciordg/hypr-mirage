@@ -19,6 +19,7 @@ jobs:
           pacman -Syu --noconfirm --needed base-devel git rust pkgconf \
             wayland libxkbcommon mesa libglvnd webkit2gtk-4.1 gtk3
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --check
       - name: Lint
@@ -35,6 +36,7 @@ jobs:
           cp target/release/hypr-mirage target/release/hypr-mirage-ui "$name/bin/"
           cp -r packaging "$name/packaging"
           cp LICENSE LOGO-LICENSE.md THIRD-PARTY.md README.md "$name/"
+          cp crates/ui/web/fonts/OFL-*.txt "$name/"
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
