@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=hypr-mirage
+Comment=Video wallpapers for Hyprland
+Exec=hypr-mirage-ui
+Icon=hypr-mirage
+Categories=Utility;Settings;
+StartupWMClass=hypr-mirage-ui
