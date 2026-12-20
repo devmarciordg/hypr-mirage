@@ -36,6 +36,7 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
 struct WpPrefs {
     muted: bool,
     volume: Option<u8>,
@@ -55,6 +56,7 @@ impl Default for WpPrefs {
 }
 
 #[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 struct Store {
     /// camelCase keys, exactly what the JS reads as `snapshot.settings`.
     settings: Map<String, Value>,
@@ -111,11 +113,56 @@ pub struct Backend {
 fn default_settings() -> Map<String, Value> {
     let Value::Object(m) = json!({
         "muted": true, "masterVolume": 100, "pauseOnFullscreen": true,
-        "extraLibraryDirs": [], "language": "auto"
+        "extraLibraryDirs": [], "language": "auto",
+        "performanceProfile": "auto", "fpsCap": 0, "hardwareDecode": true
     }) else {
         unreachable!("json! object literal")
     };
     m
+}
+
+/// The only settings the page may change, each with a value already inside its range.
+fn clean_setting(key: &str, v: &Value) -> Option<Value> {
+    match key {
+        "muted" | "pauseOnFullscreen" | "hardwareDecode" => v.as_bool().map(Value::Bool),
+        "masterVolume" => v.as_u64().map(|n| json!(n.min(100))),
+        "fpsCap" => v.as_u64().map(|n| json!(n.min(240))),
+        "performanceProfile" => v
+            .as_str()
+            .filter(|p| ["auto", "low", "balanced", "high"].contains(p))
+            .map(|p| json!(p)),
+        // Test hook: the page reports DOM measurements back through the settings file.
+        "probe" if std::env::var_os("MIRAGE_UI_EVAL").is_some() => Some(v.clone()),
+        _ => None,
+    }
+}
+
+/// One worker, one log; drop logs of the old one-process-per-video layout and thumbnails
+/// nobody asked for in a month (their cache key changes whenever the file does).
+fn prune_cache(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with("worker-") && n.ends_with(".log") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let month = std::time::Duration::from_secs(30 * 86_400);
+    if let Ok(rd) = std::fs::read_dir(dir.join("thumbs")) {
+        for e in rd.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > month);
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 
 fn camel(s: &str) -> String {
@@ -172,10 +219,105 @@ fn proc_alive(pid: u32) -> bool {
 }
 
 fn signal(pid: u32, sig: &str) {
-    let _ = Command::new("kill")
-        .arg(format!("-{sig}"))
-        .arg(pid.to_string())
-        .status();
+    let sig = match sig {
+        "STOP" => libc::SIGSTOP,
+        "CONT" => libc::SIGCONT,
+        "TERM" => libc::SIGTERM,
+        _ => return,
+    };
+    // pid 0 or a negative value would signal a whole process group.
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: `kill` takes plain integers and has no memory-safety preconditions.
+    unsafe { libc::kill(pid, sig) };
+}
+
+/// What the machine can do, read from `/proc` and `/sys` (no external tools).
+#[derive(Clone)]
+struct Hardware {
+    cores: usize,
+    ram_mb: u64,
+    gpu: String,
+    /// "nvidia", "amd", "intel" or "unknown".
+    vendor: &'static str,
+    battery: bool,
+}
+
+impl Hardware {
+    /// Profile for an unattended choice: weak or battery-powered machines get the cheap one.
+    fn recommended(&self) -> &'static str {
+        recommend(self.cores, self.ram_mb, self.vendor, self.battery)
+    }
+}
+
+fn recommend(cores: usize, ram_mb: u64, vendor: &str, battery: bool) -> &'static str {
+    if cores <= 4 || ram_mb < 7_500 || battery || vendor == "unknown" {
+        "low"
+    } else if cores >= 12 && ram_mb >= 15_000 && vendor != "intel" {
+        "high"
+    } else {
+        "balanced"
+    }
+}
+
+fn hardware() -> Hardware {
+    static CACHE: std::sync::OnceLock<Hardware> = std::sync::OnceLock::new();
+    CACHE.get_or_init(read_hardware).clone()
+}
+
+fn read_hardware() -> Hardware {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let ram_mb = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                l.strip_prefix("MemTotal:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        })
+        .map_or(0, |kb| kb / 1024);
+    let mut vendor = "unknown";
+    for card in ["card0", "card1", "card2"] {
+        let v = std::fs::read_to_string(format!("/sys/class/drm/{card}/device/vendor"))
+            .unwrap_or_default();
+        vendor = match v.trim() {
+            "0x10de" => "nvidia",
+            "0x1002" => "amd",
+            "0x8086" if vendor == "unknown" => "intel",
+            _ => continue,
+        };
+        if vendor != "intel" {
+            break;
+        }
+    }
+    let gpu = std::fs::read_dir("/proc/driver/nvidia/gpus")
+        .ok()
+        .and_then(|mut d| d.next())
+        .and_then(|e| std::fs::read_to_string(e.ok()?.path().join("information")).ok())
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("Model:").map(|m| m.trim().to_owned()))
+        })
+        .unwrap_or_else(|| vendor.to_owned());
+    let battery = std::fs::read_dir("/sys/class/power_supply").is_ok_and(|d| {
+        d.flatten().any(|e| {
+            std::fs::read_to_string(e.path().join("type")).is_ok_and(|t| t.trim() == "Battery")
+        })
+    });
+    Hardware {
+        cores,
+        ram_mb,
+        gpu,
+        vendor,
+        battery,
+    }
 }
 
 /// (name, width, height, x, y, scale percent) per Hyprland monitor.
@@ -359,7 +501,8 @@ impl Backend {
 
     // ---- workers ----------------------------------------------------------------------
 
-    fn spec_for(&self, path: &str, outputs: Vec<String>) -> Option<WorkerSpec> {
+    /// The CLI arguments of one job: a file and how it plays on `outputs`.
+    fn job_args(&self, path: &str, outputs: &[String]) -> Option<Vec<String>> {
         let found;
         let item = if let Some(i) = self.find(path) {
             i
@@ -380,7 +523,8 @@ impl Backend {
             0
         } else {
             p.volume.map_or(master, u64::from)
-        };
+        }
+        .min(100);
         let scale = match p.alignment.as_str() {
             "contain" => "fit",
             "stretch" => "stretch",
@@ -394,22 +538,59 @@ impl Backend {
             "--volume".into(),
             volume.to_string(),
             "--speed".into(),
-            format!("{:.2}", p.speed),
+            format!("{:.2}", p.speed.clamp(0.1, 4.0)),
         ];
-        if !self.get_bool("pauseOnFullscreen") {
-            args.push("--no-pause".into());
-        }
-        for o in &outputs {
+        for o in outputs {
             args.push("--output".into());
             args.push(o.clone());
         }
-        Some(WorkerSpec {
-            path: path.to_owned(),
-            outputs,
-            args,
-        })
+        Some(args)
     }
 
+    /// Flags that apply to the whole worker, from the Settings tab.
+    fn global_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if !self.get_bool("pauseOnFullscreen") {
+            args.push("--no-pause".into());
+        }
+        args.push("--perf".into());
+        args.push(self.perf_profile().into());
+        let cap = self
+            .settings()
+            .get("fpsCap")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if cap > 0 {
+            args.push("--fps-cap".into());
+            args.push(cap.min(240).to_string());
+        }
+        if !self
+            .settings()
+            .get("hardwareDecode")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            args.push("--hwdec".into());
+            args.push("no".into());
+        }
+        args
+    }
+
+    /// The profile handed to the worker: the user's choice, or what the hardware suggests.
+    fn perf_profile(&self) -> &'static str {
+        match self
+            .settings()
+            .get("performanceProfile")
+            .and_then(Value::as_str)
+        {
+            Some("low") => "low",
+            Some("balanced") => "balanced",
+            Some("high") => "high",
+            _ => hardware().recommended(),
+        }
+    }
+
+    /// One worker for every monitor: a job per distinct wallpaper, so one libmpv/GPU context serves them all.
     fn desired(&self) -> Vec<WorkerSpec> {
         let mut groups: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for (mon, path) in &self.store.assign {
@@ -419,17 +600,37 @@ impl Backend {
                 groups.entry(path).or_default().push(mon.clone());
             }
         }
-        groups
-            .into_iter()
-            .filter_map(|(path, outs)| self.spec_for(path, outs))
-            .collect()
+        let mut args = Vec::new();
+        let mut outputs = Vec::new();
+        let mut first = None;
+        // A wallpaper without outputs plays on every monitor nobody names; keep it last so
+        // named jobs are matched first by the worker.
+        let mut ordered: Vec<(&str, Vec<String>)> = groups.into_iter().collect();
+        ordered.sort_by_key(|(_, o)| o.is_empty());
+        for (path, outs) in ordered {
+            let Some(job) = self.job_args(path, &outs) else {
+                continue;
+            };
+            first.get_or_insert_with(|| path.to_owned());
+            outputs.extend(outs);
+            args.extend(job);
+        }
+        let Some(path) = first else {
+            return Vec::new();
+        };
+        args.extend(self.global_args());
+        vec![WorkerSpec {
+            path,
+            outputs,
+            args,
+        }]
     }
 
     fn spawn(&mut self, spec: WorkerSpec) {
         let log_dir = cache_dir();
         let _ = std::fs::create_dir_all(&log_dir);
-        let log =
-            std::fs::File::create(log_dir.join(format!("worker-{}.log", fnv(&spec.path)))).ok();
+        prune_cache(&log_dir);
+        let log = std::fs::File::create(log_dir.join("worker.log")).ok();
         let res = Command::new(&self.host_bin)
             .args(&spec.args)
             .stdin(Stdio::null())
@@ -534,7 +735,7 @@ impl Backend {
                 Ok(Some(st)) => {
                     if !st.success() {
                         errors.push(format!(
-                            "worker exited ({st}); see ~/.cache/hypr-mirage/worker-*.log"
+                            "worker exited ({st}); see ~/.cache/hypr-mirage/worker.log"
                         ));
                     }
                     false
@@ -546,8 +747,11 @@ impl Backend {
         if let Some(e) = errors.pop() {
             self.last_error = Some(e);
         }
-        self.persist_workers();
-        self.workers.len() != before
+        let changed = self.workers.len() != before;
+        if changed {
+            self.persist_workers();
+        }
+        changed
     }
 
     // ---- snapshot ---------------------------------------------------------------------
@@ -565,7 +769,7 @@ impl Backend {
         } else {
             "running"
         };
-        let rss: f32 = self
+        let rss: u32 = self
             .workers
             .iter()
             .filter_map(|w| std::fs::read_to_string(format!("/proc/{}/status", w.pid)).ok())
@@ -575,11 +779,11 @@ impl Backend {
                     l.strip_prefix("RssAnon:")?
                         .split_whitespace()
                         .next()?
-                        .parse::<f32>()
+                        .parse::<u32>()
                         .ok()
                 })
             })
-            .map(|kb| kb / 1024.0)
+            .map(|kb| kb / 1024)
             .sum();
         let title = first
             .and_then(|w| self.find(&w.spec.path))
@@ -608,7 +812,10 @@ impl Backend {
             "library": self.library.iter().map(|i| self.item_json(i)).collect::<Vec<_>>(),
             "roots": self.roots, "monitors": mons, "settings": self.settings(),
             "status": self.status(), "configPath": config_dir().join("settings.json"),
-            "version": env!("CARGO_PKG_VERSION"), "toast": toast
+            "version": env!("CARGO_PKG_VERSION"), "toast": toast,
+            "hardware": { "cores": hardware().cores, "ramMb": hardware().ram_mb, "gpu": hardware().gpu,
+                "vendor": hardware().vendor, "battery": hardware().battery, "recommended": hardware().recommended(),
+                "active": self.perf_profile() }
         })
     }
 
@@ -674,7 +881,10 @@ impl Backend {
                     .flatten()
                     .filter(|(k, _)| *k != "cmd")
                 {
-                    self.set(&camel(k), val.clone());
+                    let key = camel(k);
+                    if let Some(clean) = clean_setting(&key, val) {
+                        self.set(&key, clean);
+                    }
                 }
                 self.save();
                 self.reconcile();
@@ -945,6 +1155,7 @@ mod tests {
         let lib = tmp.join("data/hypr-mirage/library");
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("a.mp4"), b"x").unwrap();
+        std::fs::write(lib.join("b.mp4"), b"x").unwrap();
         // SAFETY: single test in this crate touching the environment, set before any thread reads it.
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", tmp.join("config"));
@@ -952,8 +1163,9 @@ mod tests {
             std::env::set_var("XDG_RUNTIME_DIR", tmp.join("run"));
         }
         let mut b = Backend::load(Previews::default());
-        assert_eq!(b.library.len(), 1);
+        assert_eq!(b.library.len(), 2);
         let path = b.library[0].path.clone();
+        let other = b.library[1].path.clone();
 
         let msg = json!({"cmd": "setPrefs", "path": path, "muted": false, "volume": 40, "alignment": "contain", "speed": 1.75});
         assert!(b.handle(&msg.to_string()).is_none());
@@ -969,6 +1181,63 @@ mod tests {
         assert_eq!(s["masterVolume"], 42);
         assert_eq!(s["pauseOnFullscreen"], false);
         assert_eq!(camel("pause_on_fullscreen"), "pauseOnFullscreen");
+        // Two monitors, two different wallpapers: still ONE worker process, one job each.
+        b.store.assign.insert("DP-1".into(), path.clone());
+        b.store.assign.insert("HDMI-A-1".into(), other.clone());
+        let want = b.desired();
+        assert_eq!(want.len(), 1);
+        let a = &want[0].args;
+        assert_eq!(a.iter().filter(|x| *x == "--output").count(), 2);
+        assert!(a.windows(2).any(|w| w == ["--perf", b.perf_profile()]));
+        // Same wallpaper on both: one job with two outputs.
+        b.store.assign.insert("HDMI-A-1".into(), path.clone());
+        assert_eq!(
+            b.desired()[0]
+                .args
+                .iter()
+                .filter(|x| x.ends_with("a.mp4"))
+                .count(),
+            1
+        );
+        // A volume outside 0..=100 in settings never reaches the worker's argument parser.
+        let msg = json!({"cmd": "saveSettings", "master_volume": 300, "muted": false});
+        b.handle(&msg.to_string());
+        let v = b.desired()[0].args.clone();
+        let i = v.iter().position(|x| x == "--volume").unwrap();
+        assert!(v[i + 1].parse::<u8>().unwrap() <= 100);
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn hardware_decides_the_profile() {
+        assert_eq!(recommend(4, 16_000, "nvidia", false), "low");
+        assert_eq!(recommend(16, 32_000, "nvidia", true), "low");
+        assert_eq!(recommend(8, 6_000, "amd", false), "low");
+        assert_eq!(recommend(8, 16_000, "intel", false), "balanced");
+        assert_eq!(recommend(8, 16_000, "unknown", false), "low");
+        assert_eq!(recommend(12, 16_000, "nvidia", false), "high");
+        assert_eq!(recommend(12, 32_000, "intel", false), "balanced");
+    }
+
+    #[test]
+    fn settings_from_the_page_are_whitelisted_and_clamped() {
+        assert_eq!(clean_setting("masterVolume", &json!(900)), Some(json!(100)));
+        assert_eq!(clean_setting("fpsCap", &json!(9999)), Some(json!(240)));
+        assert_eq!(clean_setting("performanceProfile", &json!("turbo")), None);
+        assert_eq!(
+            clean_setting("performanceProfile", &json!("low")),
+            Some(json!("low"))
+        );
+        assert_eq!(clean_setting("extraLibraryDirs", &json!(["/"])), None);
+        assert_eq!(clean_setting("muted", &json!("yes")), None);
+    }
+
+    #[test]
+    fn a_partial_state_file_keeps_what_it_can() {
+        let s: Store =
+            serde_json::from_str(r#"{"favorites":["x"],"wp":{"a":{"speed":2.0}}}"#).unwrap();
+        assert_eq!(s.favorites, ["x"]);
+        assert_eq!(s.wp["a"].speed, 2.0);
+        assert!(s.wp["a"].muted);
     }
 }

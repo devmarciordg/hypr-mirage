@@ -126,12 +126,23 @@ fn push(webview: &WebView, backend: &mut backend::Backend) {
 }
 
 #[cfg(target_os = "linux")]
+/// `RUST_LOG=debug` (or `hypr_mirage=debug`): the most verbose level named wins; default `info`.
+fn log_level() -> tracing::Level {
+    let spec = std::env::var("RUST_LOG").unwrap_or_default();
+    [
+        ("trace", tracing::Level::TRACE),
+        ("debug", tracing::Level::DEBUG),
+        ("info", tracing::Level::INFO),
+        ("warn", tracing::Level::WARN),
+        ("error", tracing::Level::ERROR),
+    ]
+    .into_iter()
+    .find(|(name, _)| spec.split([',', '=']).any(|p| p.trim() == *name))
+    .map_or(tracing::Level::INFO, |(_, l)| l)
+}
+
 fn main() -> std::process::ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    tracing_subscriber::fmt().with_max_level(log_level()).init();
 
     // Hotkey commands: hand them to the running UI, or run them here when it is closed.
     let remote = REMOTE
