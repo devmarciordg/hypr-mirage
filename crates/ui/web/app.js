@@ -242,10 +242,23 @@ function renderDisplays() {
 }
 
 /* ---------- settings ---------- */
+/* Performance block of the Settings tab: what this machine is, and how hard the worker may work. */
+function perfHtml(set, hw) {
+  const cur = set.performanceProfile || "auto", rec = hw.recommended || "balanced";
+  const line = t("set.hwLine", { cores: hw.cores ?? "?", ram: Math.round((hw.ramMb || 0) / 1024), gpu: esc(hw.gpu || "?") }) + (hw.battery ? " · " + t("set.battery") : "");
+  const card = (id) => `<button class="pcard${cur === id ? " on" : ""}" role="radio" aria-checked="${cur === id}" data-prof="${id}"><b>${t("prof." + id)}</b>${id === "auto" ? `<i>${t("prof.autoPick", { p: t("prof." + rec) })}</i>` : id === rec ? `<em>${t("prof.rec")}</em>` : ""}<span>${t("prof." + id + "D")}</span></button>`;
+  return `<h3>${t("set.perf")}</h3><p class="sub" id="s-hw-line">${line}</p>
+    <div class="perf" role="radiogroup" aria-label="${t("set.perf")}">${["auto", "low", "balanced", "high"].map(card).join("")}</div>
+    <p class="sub">${t("set.active", { p: t("prof." + (hw.active || rec)) })}</p>
+    <label class="field">${t("set.fpsCap")}<span id="s-fps"></span></label>
+    <label class="field chk"><input type="checkbox" id="s-hw" ${set.hardwareDecode === false ? "" : "checked"}> ${t("set.hwdec")}</label>
+    <p class="sub">${t("set.hwdecHint")}</p>`;
+}
+
 function renderSettings() {
   const s = S.snap; if (!s) return;
   const set = s.settings || {}, host = $("#v-settings");
-  const sig = JSON.stringify([set, s.roots, s.configPath]);
+  const sig = JSON.stringify([set, s.roots, s.configPath, s.hardware]);
   if (sig === S.sig.set || S.drag) return; S.sig.set = sig;
   const dirs = set.extraLibraryDirs || [];
   host.innerHTML = `<div class="set"><h2>${t("set.title")}</h2>
@@ -253,6 +266,7 @@ function renderSettings() {
     <label class="field chk"><input type="checkbox" id="s-fs" ${set.pauseOnFullscreen ? "checked" : ""}> ${t("set.pauseFs")}</label>
     <label class="field chk"><input type="checkbox" id="s-mute" ${set.muted ? "checked" : ""}> ${t("set.muteAll")}</label>
     <label class="field">${t("set.master")}<span class="row"><input type="range" id="s-vol" min="0" max="100" value="${set.masterVolume ?? 100}"><span class="val" id="s-volv">${set.masterVolume ?? 100}%</span></span></label>
+    ${perfHtml(set, s.hardware || {})}
     <h3>${t("set.folders")}</h3>
     <div class="list">${dirs.length ? dirs.map((d) => `<div class="item"><span>${esc(d)}</span></div>`).join("") : `<div class="sub">${t("set.noFolders")}</div>`}</div>
     <div class="row wrap"><button class="btn" data-a="addfolder">${t("btn.addFolder")}</button><button class="btn" data-a="logs">${t("set.logs")}</button></div>
@@ -260,6 +274,9 @@ function renderSettings() {
   dd($("#s-lang"), [["auto", t("set.auto")], ["pt-BR", "Português (Brasil)"], ["en", "English"]], set.language || "auto", (v) => { post({ cmd: "setLanguage", language: v }); setTimeout(() => location.reload(), 200); });
   $("#s-fs").onchange = (e) => post({ cmd: "saveSettings", pauseOnFullscreen: e.target.checked });
   $("#s-mute").onchange = (e) => post({ cmd: "saveSettings", muted: e.target.checked });
+  host.querySelectorAll(".pcard").forEach((b) => (b.onclick = () => post({ cmd: "saveSettings", performanceProfile: b.dataset.prof })));
+  dd($("#s-fps"), [["0", t("set.fpsDefault")], ["15", "15 fps"], ["24", "24 fps"], ["30", "30 fps"], ["60", "60 fps"]], String(set.fpsCap || 0), (x) => post({ cmd: "saveSettings", fpsCap: +x }), "grow");
+  $("#s-hw").onchange = (e) => post({ cmd: "saveSettings", hardwareDecode: e.target.checked });
   const v = $("#s-vol"); v.oninput = () => ($("#s-volv").textContent = v.value + "%");
   v.onpointerdown = () => (S.drag = true); v.onchange = () => { S.drag = false; post({ cmd: "saveSettings", masterVolume: +v.value }); };
 }
@@ -330,7 +347,7 @@ function buildCreate() {
   syncCreateTargets();
   dd($("#c-fit"), [["fill", t("cr.fill")], ["fit", t("cr.fitBars")], ["stretch", t("cr.stretch")]], CR.fit, (v) => { CR.fit = v; crLater(); }, "grow");
   const setFps = dd($("#c-fps"), [["24", "24"], ["30", "30"], ["60", "60"]], CR.fps, (v) => { CR.fps = v; }, "grow"); CR.setFps = setFps;
-  dd($("#c-q"), [["balanced", t("cr.balanced")], ["high", t("cr.high")]], CR.q, (v) => (CR.q = v), "grow");
+  dd($("#c-q"), [["balanced", t("cr.balanced")], ["high", t("cr.high")], ["compact", t("cr.compact")]], CR.q, (v) => (CR.q = v), "grow");
   $("#c-choose").onclick = () => post({ cmd: "createPick" });
   $("#c-prev").onclick = crPreview; $("#c-at").oninput = crLater;
   for (const id of ["c-start", "c-end", "c-speed", "c-fx", "c-fy", "c-br", "c-co", "c-sa", "c-fade", "c-audio"]) $("#" + id).onchange = crLater;
@@ -364,7 +381,19 @@ window.__mirageCreate = (ev) => {
 
 /* ---------- wiring ---------- */
 window.__mirageState = (s) => { S.snap = s; if (s.toast) toast(s.toast.kind, s.toast.message); if (!S.sel && items().length) S.sel = null; renderAll(); };
-window.__mirageStatus = (st) => { if (!S.snap) return; S.snap.status = st; renderNow(); renderFoot(); if (S.view === "library" || S.view === "favorites") { renderStage(); renderGrid(); } applyTint(); };
+window.__mirageStatus = (st) => {
+  if (!S.snap) return;
+  // The backend pushes every 2 s; redraw only what a change in the status can alter.
+  const key = JSON.stringify([st.state, st.activePath, st.paused, st.muted, st.workerCount, st.activeTitle, st.lastError, st.memoryMb]);
+  const grid = JSON.stringify([st.state, st.activePath]);
+  const gridChanged = grid !== S.sig.statusGrid;
+  S.snap.status = st;
+  if (key === S.sig.status) return;
+  S.sig.status = key; S.sig.statusGrid = grid;
+  renderNow(); renderFoot();
+  if (gridChanged && (S.view === "library" || S.view === "favorites")) { renderStage(); renderGrid(); }
+  applyTint();
+};
 
 document.addEventListener("DOMContentLoaded", () => {
   document.documentElement.lang = LANG === "pt" ? "pt-BR" : "en";

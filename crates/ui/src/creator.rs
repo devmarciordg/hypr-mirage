@@ -114,7 +114,7 @@ impl EditSpec {
         if !["fill", "fit", "stretch"].contains(&self.fit.as_str()) {
             return Err("Unknown fit mode".into());
         }
-        if !["balanced", "high"].contains(&self.quality.as_str()) {
+        if !["balanced", "high", "compact"].contains(&self.quality.as_str()) {
             return Err("Unknown quality".into());
         }
         in_range("focus x", self.focus_x, 0.0, 1.0)?;
@@ -307,11 +307,13 @@ pub fn build_args(spec: &EditSpec, nvenc: bool, part: &Path) -> Vec<String> {
     }
 
     let high = spec.quality == "high";
+    // "compact" is H.265: 30-45% smaller files at the same look, but decoding it in hardware needs a newer GPU.
+    let hevc = spec.quality == "compact";
     if nvenc {
         a.extend(
             [
                 "-c:v",
-                "h264_nvenc",
+                if hevc { "hevc_nvenc" } else { "h264_nvenc" },
                 "-preset",
                 "p5",
                 "-tune",
@@ -319,16 +321,24 @@ pub fn build_args(spec: &EditSpec, nvenc: bool, part: &Path) -> Vec<String> {
                 "-rc",
                 "vbr",
                 "-cq",
-                if high { "19" } else { "21" },
+                if high {
+                    "19"
+                } else if hevc {
+                    "23"
+                } else {
+                    "21"
+                },
                 "-b:v",
                 "0",
                 "-profile:v",
-                "high",
+                if hevc { "main" } else { "high" },
                 "-bf",
                 "2",
             ]
             .map(str::to_owned),
         );
+    } else if hevc {
+        a.extend(["-c:v", "libx265", "-preset", "medium", "-crf", "26"].map(str::to_owned));
     } else {
         a.extend(
             [
@@ -346,7 +356,12 @@ pub fn build_args(spec: &EditSpec, nvenc: bool, part: &Path) -> Vec<String> {
             .map(str::to_owned),
         );
     }
-    a.extend(["-pix_fmt", "yuv420p", "-g", &(spec.fps * 2).to_string()].map(str::to_owned));
+    if hevc {
+        // Players need the `hvc1` tag to open H.265 in MP4.
+        a.extend(["-tag:v", "hvc1"].map(str::to_owned));
+    }
+    // A loop never seeks: long GOPs shrink the file 5-15%.
+    a.extend(["-pix_fmt", "yuv420p", "-g", &(spec.fps * 10).to_string()].map(str::to_owned));
     a.extend(
         [
             "-movflags",
