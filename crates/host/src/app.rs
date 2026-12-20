@@ -37,6 +37,10 @@ struct Monitor {
     layer: LayerSurface,
     output: wl_output::WlOutput,
     name: String,
+    /// Index into `Args::jobs`.
+    job: usize,
+    plays_audio: bool,
+    last_draw: Option<std::time::Instant>,
     size_px: (i32, i32),
     scale: i32,
     /// Waiting for the compositor's frame callback.
@@ -59,6 +63,7 @@ struct App {
     mpv_lib: Arc<MpvLib>,
     render_api: Arc<RenderApi>,
     args: Args,
+    min_interval: Option<std::time::Duration>,
     monitors: Vec<Monitor>,
     wake: ping::Ping,
     exit: bool,
@@ -91,6 +96,7 @@ pub fn run(args: Args) -> Result<(), String> {
         wake,
         exit: false,
         failure: None,
+        min_interval: args.min_frame_interval(),
         args,
     };
 
@@ -173,17 +179,19 @@ impl App {
             .name
             .clone()
             .unwrap_or_else(|| format!("output-{}", output.id()));
-        if !self.args.outputs.is_empty() && !self.args.outputs.contains(&name) {
+        let Some(job_idx) = self.args.job_for(&name) else {
             return;
-        }
+        };
         if self.monitors.iter().any(|m| m.output == output) {
             return;
         }
+        let job = &self.args.jobs[job_idx];
 
         let cfg = PlayerConfig {
-            scale: self.args.scale,
-            volume: self.args.volume,
-            speed: self.args.speed,
+            scale: job.scale,
+            volume: job.volume,
+            speed: job.speed,
+            perf: self.args.perf,
         };
         let player = match Player::new(&self.mpv_lib, &cfg) {
             Ok(p) => p,
@@ -195,10 +203,9 @@ impl App {
             tracing::warn!(%err, "could not set hwdec");
         }
 
-        // Muted, or not the first monitor: skip audio decode (a second mpv would only play it out of sync).
-        if (self.args.volume == 0 || !self.monitors.is_empty())
-            && let Err(err) = player.set_property("aid", "no")
-        {
+        // Only the first audible monitor plays sound: a second mpv would only play it out of sync.
+        let plays_audio = job.volume > 0 && !self.monitors.iter().any(|m| m.plays_audio);
+        if !plays_audio && let Err(err) = player.set_property("aid", "no") {
             tracing::warn!(%err, "could not disable audio");
         }
 
@@ -232,6 +239,9 @@ impl App {
             layer,
             output,
             name,
+            job: job_idx,
+            plays_audio,
+            last_draw: None,
             size_px: (0, 0),
             // shortcut: integer scale only, no wp_fractional_scale; add it for fractional-scale setups.
             scale: info.scale_factor.max(1),
@@ -299,7 +309,7 @@ impl App {
         m.wl_egl = Some(wl_egl);
         m.egl_surface = Some(surface);
         m.render = Some(render);
-        if let Err(err) = m.player.load_file(&self.args.file) {
+        if let Err(err) = m.player.load_file(&self.args.jobs[m.job].file) {
             return self.fail(format!("loadfile: {err}"));
         }
         // First (black) frame so the compositor maps the surface.
@@ -310,6 +320,12 @@ impl App {
         let m = &mut self.monitors[idx];
         if m.frame_pending {
             m.dirty = true;
+            return;
+        }
+        // Frame-rate ceiling of the performance profile: skip this frame; mpv announces the next one.
+        if let (Some(min), Some(last)) = (self.min_interval, m.last_draw)
+            && last.elapsed() < min
+        {
             return;
         }
         let (Some(render), Some(surface)) = (&m.render, m.egl_surface) else {
@@ -331,6 +347,7 @@ impl App {
         m.frame_pending = true;
         m.dirty = false;
         m.draws += 1;
+        m.last_draw = Some(std::time::Instant::now());
     }
 
     fn apply_fullscreen(&mut self, map: &FullscreenMap) {

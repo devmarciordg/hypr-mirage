@@ -76,6 +76,7 @@ pub struct PlayerConfig {
     /// 0 mutes and skips audio decoding.
     pub volume: u8,
     pub speed: f64,
+    pub perf: Perf,
 }
 
 /// The loaded library and the symbols every player needs.
@@ -154,6 +155,41 @@ fn cstr(s: &str) -> Result<CString, String> {
     CString::new(s).map_err(|_| format!("NUL byte in {s:?}"))
 }
 
+/// How much work the worker may spend per frame. Chosen by the user (or by the hardware, in the manager).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Perf {
+    /// Cheapest: fast scalers, one decoder thread, at most 30 presented frames per second.
+    Low,
+    #[default]
+    Balanced,
+    /// mpv's own quality defaults and automatic decoder threads.
+    High,
+}
+
+impl Perf {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "low" => Some(Self::Low),
+            "balanced" => Some(Self::Balanced),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    fn decoder_threads(self) -> &'static str {
+        match self {
+            Self::Low => "1",
+            Self::Balanced => "2",
+            Self::High => "0",
+        }
+    }
+
+    /// Presented-frames-per-second ceiling this profile implies, if any.
+    pub fn fps_cap(self) -> Option<u32> {
+        (self == Self::Low).then_some(30)
+    }
+}
+
 /// One mpv instance; destroyed on drop.
 pub struct Player {
     lib: Arc<MpvLib>,
@@ -179,6 +215,12 @@ impl Player {
             lib: Arc::clone(lib),
             raw,
         };
+        // First, so the individual options below win over the profile's bundle. Older mpv has no `fast`.
+        if cfg.perf != Perf::High
+            && let Err(err) = p.option("profile", "fast")
+        {
+            tracing::warn!(%err, "mpv profile fast unavailable");
+        }
         let muted = cfg.volume == 0;
         let volume = cfg.volume.to_string();
         let speed = format!("{}", cfg.speed);
@@ -201,6 +243,7 @@ impl Player {
             ("demuxer-readahead-secs", "2"),
             ("volume", &volume),
             ("speed", &speed),
+            ("vd-lavc-threads", cfg.perf.decoder_threads()),
         ] {
             p.option(k, v)?;
         }

@@ -12,16 +12,27 @@ mod mpv;
 #[cfg(target_os = "linux")]
 mod mpv_render;
 
+/// `RUST_LOG=debug` (or `hypr_mirage=debug`): the most verbose level named wins; default `info`.
+#[cfg(target_os = "linux")]
+fn log_level() -> tracing::Level {
+    let spec = std::env::var("RUST_LOG").unwrap_or_default();
+    [
+        ("trace", tracing::Level::TRACE),
+        ("debug", tracing::Level::DEBUG),
+        ("info", tracing::Level::INFO),
+        ("warn", tracing::Level::WARN),
+        ("error", tracing::Level::ERROR),
+    ]
+    .into_iter()
+    .find(|(name, _)| spec.split([',', '=']).any(|p| p.trim() == *name))
+    .map_or(tracing::Level::INFO, |(_, l)| l)
+}
+
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    tracing_subscriber::fmt().with_max_level(log_level()).init();
 
     match cli::parse(std::env::args().skip(1)) {
         Ok(cli::Command::PrintFullscreen) => {
